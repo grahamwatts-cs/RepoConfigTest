@@ -1,0 +1,33 @@
+# Runs the offline test suite. Takes effect once this directory is the root of
+# a repository. The live tests (tests/live) are not run here: they need a gh
+# login with admin on a sandbox repository.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install jq
+        if: runner.os == 'macOS'
+        run: command -v jq || brew install jq
+
+      - name: ShellCheck
+        if: runner.os == 'Linux'
+        run: shellcheck gh-repo-baseline.sh tests/run.sh tests/helpers/bin/gh
+
+      - name: Tests
+        run: tests/run.sh --formatter tap13 tests

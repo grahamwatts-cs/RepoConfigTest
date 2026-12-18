@@ -1,0 +1,3 @@
+#!/bin/sh
+# Retries in the script back off with sleep. Tests should not wait.
+exit 0

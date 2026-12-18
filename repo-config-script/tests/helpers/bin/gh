@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+#
+# Simulated GitHub CLI for the test suite.
+#
+# Repository state is held as JSON files under $MOCK_GH_STATE/api, one file per
+# REST path (query strings dropped): GET repos/acme/widgets reads
+# api/repos/acme/widgets.json. A missing file is an HTTP 404. --jq filters are
+# applied with the real jq, so the script's filters are exercised as written.
+#
+# Writes change the state as GitHub would (closely enough for these tests), so a
+# second run of the script sees the result of the first.
+#
+# Every call is appended to $MOCK_GH_STATE/calls.log as "METHOD path", and
+# every write to writes.log as "METHOD path <compact body>".
+#
+# Test controls, all optional files under $MOCK_GH_STATE:
+#   auth-fail      gh auth status fails
+#   failures       lines of "METHOD path count message": the next <count> calls
+#                  fail with <message> on stderr
+#   frozen         lines of "METHOD path": the write succeeds but changes nothing
+
+set -u
+
+state="${MOCK_GH_STATE:?MOCK_GH_STATE must be set}"
+api="${state}/api"
+jq_bin="${MOCK_JQ:-jq}"
+calls="${state}/calls.log"
+writes="${state}/writes.log"
+
+mkdir -p "$api"
+
+if [ "${1:-}" = --version ]; then
+  echo "gh version 0.0.0-mock (test double)"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+
+record_write() {
+  local method="$1" path="$2" body="${3:-}"
+  local compact=""
+  if [ -n "$body" ] && [ -f "$body" ]; then
+    compact=$("$jq_bin" -c . "$body" 2> /dev/null) || compact=$(tr '\n' ' ' < "$body")
+  fi
+  printf '%s %s %s\n' "$method" "$path" "$compact" >> "$writes"
+}
+
+# Fails the call if a matching rule in "failures" has attempts left.
+maybe_fail() {
+  local method="$1" path="$2" rules="${state}/failures" line message
+  [ -f "$rules" ] || return 0
+  line=$(awk -v m="$method" -v p="$path" '$1 == m && $2 == p && $3 > 0 { print NR; exit }' "$rules")
+  [ -n "$line" ] || return 0
+  message=$(awk -v n="$line" 'NR == n { $1 = ""; $2 = ""; $3 = ""; sub(/^ +/, ""); print }' "$rules")
+  awk -v n="$line" 'NR == n { $3 = $3 - 1 } { print }' "$rules" > "${rules}.tmp"
+  mv "${rules}.tmp" "$rules"
+  printf '%s\n' "$message" >&2
+  exit 1
+}
+
+is_frozen() {
+  [ -f "${state}/frozen" ] && grep -Fxq -- "$1 $2" "${state}/frozen"
+}
+
+not_found() {
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+}
+
+# merge_into FILE BODY: shallow-merge BODY into FILE (creating FILE).
+merge_into() {
+  local file="$1" body="$2"
+  mkdir -p "$(dirname "$file")"
+  if [ -f "$file" ] && [ -s "$file" ]; then
+    "$jq_bin" -s '.[0] * .[1]' "$file" "$body" > "${file}.tmp" && mv "${file}.tmp" "$file"
+  else
+    "$jq_bin" . "$body" > "$file"
+  fi
+}
+
+next_id() {
+  local file="${state}/next-id" id=1000
+  [ -f "$file" ] && id=$(cat "$file")
+  echo $((id + 1)) > "$file"
+  echo "$id"
+}
+
+# Real GitHub creates new repositories with these settings.
+create_repository() {
+  local owner="$1" owner_type="$2" body="$3"
+  local name visibility base
+  name=$("$jq_bin" -r .name "$body")
+  visibility=$("$jq_bin" -r 'if has("visibility") then .visibility elif .private == false then "public" else "private" end' "$body")
+  base="${api}/repos/${owner}/${name}"
+  mkdir -p "${base}/actions/permissions"
+  "$jq_bin" -n --arg o "$owner" --arg t "$owner_type" --arg n "$name" --arg v "$visibility" '{
+    id: 1, name: $n, full_name: "\($o)/\($n)", owner: {login: $o, type: $t},
+    permissions: {admin: true}, archived: false, visibility: $v, private: ($v != "public"),
+    description: null, default_branch: "main", allow_forking: true,
+    has_issues: true, has_wiki: true, has_projects: true, has_discussions: false,
+    allow_squash_merge: true, allow_merge_commit: true, allow_rebase_merge: true,
+    allow_auto_merge: false, allow_update_branch: false, delete_branch_on_merge: false,
+    squash_merge_commit_title: "COMMIT_OR_PR_TITLE", squash_merge_commit_message: "COMMIT_MESSAGES"
+  }' > "${base}.json"
+  echo '{"enabled":true,"allowed_actions":"all","sha_pinning_required":false}' > "${base}/actions/permissions.json"
+  echo '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}' \
+    > "${base}/actions/permissions/workflow.json"
+  echo '{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}' \
+    > "${base}/actions/permissions/selected-actions.json"
+  echo '[]' > "${base}/rulesets.json"
+  [ "$owner_type" = Organization ] && echo '[]' > "${base}/teams.json"
+  cat "${base}.json"
+}
+
+# ---------------------------------------------------------------------------
+
+handle_auth() {
+  echo "AUTH $*" >> "$calls"
+  if [ -f "${state}/auth-fail" ]; then
+    echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
+    exit 1
+  fi
+  echo "github.com: Logged in to github.com account mock-user"
+  exit 0
+}
+
+handle_repo_edit() {
+  local slug="$2" flag="${3:-}" value
+  echo "EDIT repo ${slug} ${flag}" >> "$calls"
+  maybe_fail EDIT "repo/${slug}"
+  printf 'EDIT repo/%s %s\n' "$slug" "$flag" >> "$writes"
+  case "$flag" in
+    --enable-discussions=*)
+      value="${flag#*=}"
+      [ -f "${api}/repos/${slug}.json" ] || not_found
+      is_frozen EDIT "repo/${slug}" && exit 0
+      "$jq_bin" --argjson v "$value" '.has_discussions = $v' "${api}/repos/${slug}.json" > "${api}/repos/${slug}.json.tmp" \
+        && mv "${api}/repos/${slug}.json.tmp" "${api}/repos/${slug}.json"
+      ;;
+  esac
+  exit 0
+}
+
+handle_api() {
+  local method=GET endpoint="" filter="" input="" path file
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -X | --method) method="$2"; shift 2 ;;
+      -H | --header | -f | -F | --field | --raw-field) shift 2 ;;
+      --jq | -q) filter="$2"; shift 2 ;;
+      --input) input="$2"; shift 2 ;;
+      --paginate | --silent | -i | --include) shift ;;
+      *) endpoint="$1"; shift ;;
+    esac
+  done
+
+  path="${endpoint%%\?*}"
+  path="${path#/}"
+  file="${api}/${path}.json"
+  echo "${method} ${path}" >> "$calls"
+  maybe_fail "$method" "$path"
+
+  if [ "$method" = GET ]; then
+    [ -f "$file" ] || not_found
+    if [ -n "$filter" ]; then
+      # gh evaluates --jq with gojq, which keeps object keys sorted: on output,
+      # and when iterating with to_entries. jq keeps insertion order, so match it.
+      "$jq_bin" -r -S "def to_entries: [keys[] as \$k | {key: \$k, value: .[\$k]}]; ${filter}" "$file"
+    else
+      cat "$file"
+    fi
+    exit $?
+  fi
+
+  record_write "$method" "$path" "$input"
+  if is_frozen "$method" "$path"; then
+    [ -n "$input" ] && cat "$input"
+    exit 0
+  fi
+
+  case "${method} ${path}" in
+    "POST orgs/"*/repos)
+      local org="${path#orgs/}"
+      create_repository "${org%/repos}" Organization "$input"
+      ;;
+    "POST user/repos")
+      create_repository "$("$jq_bin" -r .login "${api}/user.json")" User "$input"
+      ;;
+    "POST repos/"*/rulesets)
+      local id list="${file}"
+      [ -f "$list" ] || not_found
+      id=$(next_id)
+      mkdir -p "${api}/${path}"
+      "$jq_bin" --argjson id "$id" '. + {id: $id}' "$input" > "${api}/${path}/${id}.json"
+      "$jq_bin" --slurpfile r "${api}/${path}/${id}.json" '. + [$r[0] | {id, name, target, enforcement}]' "$list" \
+        > "${list}.tmp" && mv "${list}.tmp" "$list"
+      cat "${api}/${path}/${id}.json"
+      ;;
+    "PUT repos/"*/rulesets/*)
+      local id="${path##*/}" list="${api}/${path%/*}.json"
+      [ -f "$file" ] || not_found
+      "$jq_bin" --argjson id "$id" '. + {id: $id}' "$input" > "$file"
+      "$jq_bin" --slurpfile r "$file" 'map(if .id == $r[0].id then ($r[0] | {id, name, target, enforcement}) else . end)' \
+        "$list" > "${list}.tmp" && mv "${list}.tmp" "$list"
+      cat "$file"
+      ;;
+    "PUT repos/"*/vulnerability-alerts)
+      : > "$file"
+      ;;
+    "DELETE repos/"*/vulnerability-alerts)
+      rm -f "$file"
+      ;;
+    "PUT orgs/"*/teams/*/repos/*)
+      # orgs/ORG/teams/SLUG/repos/OWNER/REPO
+      local rest="${path#orgs/*/teams/}" slug permission role teams
+      slug="${rest%%/*}"
+      teams="${api}/repos/${rest#*/repos/}/teams.json"
+      permission=$("$jq_bin" -r .permission "$input")
+      case "$permission" in pull) role=read ;; push) role=write ;; *) role="$permission" ;; esac
+      mkdir -p "$(dirname "$file")"
+      "$jq_bin" -n --arg r "$role" '{role_name: $r}' > "$file"
+      [ -f "$teams" ] || echo '[]' > "$teams"
+      "$jq_bin" --arg s "$slug" --arg p "$permission" '
+        ({admin: ["admin","maintain","push","triage","pull"], maintain: ["maintain","push","triage","pull"],
+          push: ["push","triage","pull"], triage: ["triage","pull"], pull: ["pull"]}[$p]) as $has
+        | map(select(.slug != $s)) + [{slug: $s,
+            permissions: (["admin","maintain","push","triage","pull"] | map({(.): (. as $k | $has | index($k) != null)}) | add)}]' \
+        "$teams" > "${teams}.tmp" && mv "${teams}.tmp" "$teams"
+      ;;
+    "PATCH "* | "PUT "*)
+      [ -n "$input" ] && merge_into "$file" "$input"
+      [ -f "$file" ] && cat "$file"
+      ;;
+    "DELETE "*)
+      rm -f "$file"
+      ;;
+  esac
+  exit 0
+}
+
+case "${1:-}" in
+  auth) handle_auth "$@" ;;
+  api) handle_api "$@" ;;
+  repo)
+    [ "${2:-}" = edit ] || { echo "mock gh: unsupported: $*" >&2; exit 64; }
+    shift
+    handle_repo_edit "$@"
+    ;;
+  *)
+    echo "mock gh: unsupported command: $*" >&2
+    exit 64
+    ;;
+esac
